@@ -1,0 +1,40 @@
+{
+ "exe": "/path/to/ling-fast/build-fast/maya-ling",
+ "backend": "hip",
+ "gpu": [
+  0
+ ],
+ "args": [
+  "--serve",
+  "--gguf",
+  "/path/to/Ling-3.2-air-Maya-GGUF/Ling-3.2-air-Maya-L-IQ3_S-00001-of-00002.gguf",
+  "--max-context",
+  "262144",
+  "--kv",
+  "fp16",
+  "--reserve-gb",
+  "12.4",
+  "--drafting",
+  "auto",
+  "--mmproj",
+  "/path/to/Ling-3.2-air-Maya-GGUF/Ling-3.2-air-mmproj-BF16.gguf",
+  "--prefill-chunk",
+  "16384"
+ ],
+ "cwd": "/path/to/ling-fast",
+ "tokenizer": "/path/to/Ling-3.2-air-Maya-GGUF/maya-ling/tokenizer",
+ "chat_template": "/path/to/Ling-3.2-air-Maya-GGUF/maya-ling/tokenizer/chat_template.jinja",
+ "model_name": "ling-3.2-air",
+ "port": 8080,
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "top_k": 20
+ },
+ "reasoning_effort": "high",
+ "lib_dirs": [
+  "/opt/rocm-7.2.4/lib"
+ ],
+ "log": "/path/to/ling-fast/ling-fast-serve.log",
+ "host": "127.0.0.1"
+}

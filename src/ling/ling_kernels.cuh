@@ -161,6 +161,7 @@ void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_en
 
 /// Fast 2-stage on-device top-1 + softmax confidence probability for a single logit row (writes 2 floats: {bits(id), prob}).
 void top1_prob_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, float* out_pair, cudaStream_t s);
+void lf_gather_rows(const uint8_t* src, uint8_t* dst, const int* pairs, int n, size_t ld, cudaStream_t s);
 
 /// Fast batched on-device argmax for W logit rows [W][n] -> out_ids[W].
 void argmax_rows_f32(const float* logits, int W, int n, float* scratch_val, int* scratch_idx, int* out_ids,

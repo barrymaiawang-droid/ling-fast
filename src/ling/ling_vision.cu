@@ -517,7 +517,15 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
     };
     int cc_maj = 8;
     VK(cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, p_->dev));
+#ifdef MAYA_USE_HIP
+    // HIP runs this tower's GEMMs in FP16 (gemm_dt below), so the BF16 weights/activations must always be converted.
+    // The compute-capability test is an NVIDIA notion: ROCm reports gfx11xx as major 11, which would skip the
+    // conversion and feed BF16 bytes to an FP16 GEMM (garbage picture features; the model then ignores the picture).
+    (void) cc_maj;
+    const bool use_bf16 = false;
+#else
     const bool use_bf16 = (cc_maj >= 8);
+#endif
 #ifndef MAYA_USE_HIP
     const cudaDataType_t gemm_dt = use_bf16 ? CUDA_R_16BF : CUDA_R_16F;
     const cublasComputeType_t attn_compute = use_bf16 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;

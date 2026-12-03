@@ -1,5 +1,8 @@
 // src/ling/ling_model.cu - Ling-3.2-air (bailingmoe3) loader, decode (CUDA graph / GPU cache / CPU lane),
 // double-buffered batched prefill (KDA + MLA WMMA + grouped MoE), multi-GPU layer split, and optional MTP block.
+#include "ds4_lt.hpp"
+#include "maya/kernels/rdna_wmma.hpp"
+#include "lf_lt.hpp"
 #include "ling_model.hpp"
 
 #include "ling_dense.hpp"
@@ -44,6 +47,64 @@
         if (s_ != CUBLAS_STATUS_SUCCESS)                                                                               \
             throw std::runtime_error("cuBLAS error " + std::to_string((int) s_) + " at " #x);                         \
     } while (0)
+
+// ling-fast: stage timers (LINGFAST_PROF=1): each scope waits for the stream before and after, so the sums are real
+// GPU time; off by default (no waits, no cost).
+namespace lfprof {
+struct Acc { const char* name; double ms; long n; };
+static const bool on = [] { const char* e = std::getenv("LINGFAST_PROF"); return e != nullptr && e[0] == '1'; }();
+static Acc accs[64];
+static int nacc = 0;
+static int id(const char* name) {
+    for (int i = 0; i < nacc; ++i) if (std::strcmp(accs[i].name, name) == 0) return i;
+    accs[nacc] = {name, 0.0, 0};
+    return nacc++;
+}
+struct Scope {
+    int i = -1;
+    cudaStream_t s;
+    std::chrono::steady_clock::time_point t0;
+    Scope(const char* n, cudaStream_t s_, bool en = on) : s(s_) {
+        if (!en) return;
+        cudaStreamSynchronize(s);
+        i = id(n);
+        t0 = std::chrono::steady_clock::now();
+    }
+    ~Scope() {
+        if (i < 0) return;
+        cudaStreamSynchronize(s);
+        accs[i].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        accs[i].n++;
+    }
+};
+// (the one-token step's scopes: LINGFAST_PROFD=1 with --no-graph; a sync inside a graph capture is an error)
+static const bool on_dec = [] { const char* e = std::getenv("LINGFAST_PROFD"); return e != nullptr && e[0] == '1'; }();
+static void dump(const char* tag, double total_ms) {
+    if (!on && !on_dec) return;
+    std::fprintf(stderr, "lfprof %s total=%.1fms\n", tag, total_ms);
+    for (int i = 0; i < nacc; ++i) {
+        std::fprintf(stderr, "lfprof   %-18s %9.1f ms %5.1f%%  n=%ld\n", accs[i].name, accs[i].ms,
+                     total_ms > 0 ? 100.0 * accs[i].ms / total_ms : 0.0, accs[i].n);
+        accs[i].ms = 0.0;
+        accs[i].n = 0;
+    }
+}
+}   // namespace lfprof
+#define LFP_CAT2(a, b) a##b
+#define LFP_CAT(a, b) LFP_CAT2(a, b)
+#define LFP(name, s) lfprof::Scope LFP_CAT(lfp_, __LINE__)(name, s)
+#define LFPD(name, s) lfprof::Scope LFP_CAT(lfpd_, __LINE__)(name, s, lfprof::on_dec && !capture_safe_now)
+#define LFPW(name, s) lfprof::Scope LFP_CAT(lfpw_, __LINE__)(name, s, lfprof::on_dec)
+
+// ling-fast: the attention's query tile (rows of one score / softmax / PV launch): LINGFAST_BQ, default 256 (as before)
+static int lf_bq_tile() {
+    static const int v = [] {
+        const char* e = std::getenv("LINGFAST_BQ");
+        const int n = e != nullptr ? std::atoi(e) : 0;
+        return n >= 64 ? n : 256;
+    }();
+    return v;
+}
 
 namespace ling {
 
@@ -946,7 +1007,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             const size_t mla_b_old = (size_t) P * ((size_t) H * c.qk_head * 6 + (size_t) (KL + R) * 4 +
                                                    (size_t) H * KL * 10 + (size_t) H * c.v_head * 4 + (size_t) H * 4) +
                                      4096;
-            const size_t bq_max = (size_t) std::min(P, 256);
+            const size_t bq_max = (size_t) std::min(P, lf_bq_tile());
             const size_t bk_max = 1024;
             const size_t mla_b_tiled =
                 (size_t) P * ((size_t) H * c.qk_head * 4 + (size_t) (KL + R) * 4 + (size_t) H * 4 +
@@ -2079,6 +2140,7 @@ void Model::transfer_x(int g_from, int g_to, int T, bool prefill_buf) {
 
 // ------------------------------ single-token decode ------------------------------
 
+static bool lf_capture_now = true;   // ling-fast: set by decode_segment for the scopes below
 void Model::kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     const Config& c = c_;
     const int DI = c.d_inner(), H = c.n_head;
@@ -2093,7 +2155,12 @@ void Model::kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     j[3] = mk(l.wf, gp.f, l.dt_bias);
     j[4] = mk(l.wbeta, gp.beta);
     j[5] = mk(l.wg, gp.g2);
-    if (!iq::mv(j, 6, s)) throw std::runtime_error("kda: type not supported");
+    const bool capture_safe_now = lf_capture_now;
+    {
+        LFPD("d.kda.mv6", s);
+        if (!iq::mv(j, 6, s)) throw std::runtime_error("kda: type not supported");
+    }
+    LFPD("d.kda.rest", s);
 
     k::kda_prep_full(gp.q, gp.k, gp.v, gp.f, l.conv_q, l.conv_k, l.conv_v, l.conv_state, l.ssm_a, c.kda_lb, c.eps, H,
                      c.kda_head, c.d_conv, gp.qc, gp.kc, gp.vc, gp.g1, s);
@@ -2224,6 +2291,9 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         CK(cudaEventRecord(gp.ev_sh, gp.s_copy));
     }
 
+    {
+    const bool capture_safe_now = lf_capture_now;
+    LFPD("d.moe.router", s);
     if (l.router_type == 0)
         hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
                       (size_t) c.n_expert, 1.0f, s);
@@ -2234,6 +2304,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     last_kernel_ = "router_grouped";
     k::router_grouped(gp.rlog, l.rb_dev, 1, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids,
                       gp.d_w, s, gp.d_route_err);
+    }
     if (seam) dump_seam_i32(gp, "ffn_moe_topk-" + std::to_string(il), gp.d_ids, (size_t) NU);
 
     iq::Args a;
@@ -2257,13 +2328,24 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     a.pexp = o_.lane_parity ? 1 : 0;
 
     if (l.n_res == c.n_expert) {
-        hy::plan_experts(gp.d_ids, NU, l.fl.vram, l.blob, gp.d_plan, s);
-        if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
+        const bool capture_safe_now = lf_capture_now;
+        {
+            LFPD("d.moe.plan", s);
+            hy::plan_experts(gp.d_ids, NU, l.fl.vram, l.blob, gp.d_plan, s);
+        }
+        {
+            LFPD("d.moe.gate_up", s);
+            if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
+        }
         if (seam && c.clamp_exp[il] > 1e-6f)
             dump_seam_f32(gp, "ffn_moe_swiglu_limited-" + std::to_string(il), gp.eh, (size_t) NU * FE);
-        if (o_.lane_parity) k::q8k_rows(gp.eh, NU, FE, gp.ehq, gp.ehd, s);
-        else hy::q8_rows(gp.eh, (size_t) FE, NU, FE, gp.ehq, gp.ehd, s);
-        if (!iq::down(a, NU, 1, s)) throw std::runtime_error("moe: down failed");
+        {
+            LFPD("d.moe.down", s);
+            if (o_.lane_parity) k::q8k_rows(gp.eh, NU, FE, gp.ehq, gp.ehd, s);
+            else hy::q8_rows(gp.eh, (size_t) FE, NU, FE, gp.ehq, gp.ehd, s);
+            if (!iq::down(a, NU, 1, s)) throw std::runtime_error("moe: down failed");
+        }
+        LFPD("d.moe.sum+shared", s);
         hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
         if (seam) run_shared(s);
         else CK(cudaStreamWaitEvent(s, gp.ev_sh, 0));
@@ -2454,6 +2536,7 @@ void Model::decode_segment(int gi, bool capture_safe) {
     const int E = c.n_embd;
     const bool seam = !capture_safe && !o_.seam_dir.empty();
     cudaStream_t s = gp.s;
+    lf_capture_now = capture_safe;
 
     if (gi == 0) {
         if (!k::emb_rows(emb_.p, emb_.type, emb_.k, gp.d_step, 1, gp.x, s))
@@ -2469,9 +2552,11 @@ void Model::decode_segment(int gi, bool capture_safe) {
         }
         if (seam) dump_seam_f32(gp, "attn_norm-" + std::to_string(il), gp.cur, (size_t) E);
         const bool fuse_attn = !seam;
-        if (l.kda) kda_decode(gp, l, il, seam, !fuse_attn);
-        else mla_decode(gp, l, il, seam, !fuse_attn);
+        const bool capture_safe_now = capture_safe;
+        if (l.kda) { LFPD("d.kda", s); kda_decode(gp, l, il, seam, !fuse_attn); }
+        else { LFPD("d.mla", s); mla_decode(gp, l, il, seam, !fuse_attn); }
         if (fuse_attn) {
+            LFPD("d.norm", s);
             k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, 1, E, c.eps, gp.cur, gp.xq, gp.xd, s);
         } else {
             if (seam) dump_seam_f32(gp, "ffn_inp-" + std::to_string(il), gp.x, (size_t) E);
@@ -2482,8 +2567,8 @@ void Model::decode_segment(int gi, bool capture_safe) {
             if (il + 1 < gp.l1) next_norm = layers_[(size_t) (il + 1)].attn_norm;
             else if (gi == (int) gpus_.size() - 1) next_norm = out_norm_;
         }
-        if (il < c.n_dense_lead) ffn_dense_decode(gp, l, il, seam, next_norm);
-        else ffn_moe_decode(gp, l, il, seam, next_norm);
+        if (il < c.n_dense_lead) { LFPD("d.ffn_dense", s); ffn_dense_decode(gp, l, il, seam, next_norm); }
+        else { LFPD("d.moe", s); ffn_moe_decode(gp, l, il, seam, next_norm); if (lfprof::on_dec && !capture_safe) (void) cudaStreamSynchronize(gp.s_copy); }
         normed = (next_norm != nullptr);
         if (seam) dump_seam_f32(gp, "l_out-" + std::to_string(il), gp.x, (size_t) E);
     }
@@ -2496,6 +2581,8 @@ void Model::decode_segment(int gi, bool capture_safe) {
         if (seam) dump_seam_f32(gp, "result_norm", gp.cur, (size_t) E);
         iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, 1, gp.xq, gp.xd, gp.logits, (size_t) out_w_.n,
                     nullptr, 1.0f};
+        const bool capture_safe_now = capture_safe;
+        LFPD("d.head", s);
         if (!iq::mv(&j, 1, s)) throw std::runtime_error("output: type not supported");
     }
 }
@@ -2541,18 +2628,55 @@ const float* Model::step(int token, int pos) {
         k::store_hring(gl.hn, 1, c_.n_embd, mtp_.hring, MtpWeights::kRing, pos, gl.s);
         if ((int) mtp_tokens_.size() <= pos) mtp_tokens_.resize((size_t) (pos + 1), 0);
         mtp_tokens_[(size_t) pos] = token;
+        lf_sv_add(&token, 1, true);
     }
     launches_per_tok_ = graph_ok ? (unsigned long long) ngpu * 2ULL : (unsigned long long) c_.n_layers * 14ULL;
     check_route_and_fault("decode");
+    if (lfprof::on_dec) {
+        static int lf_steps = 0;
+        static auto lf_t0 = std::chrono::steady_clock::now();
+        if (++lf_steps % 64 == 0) {
+            const auto now = std::chrono::steady_clock::now();
+            lfprof::dump("decode x64", std::chrono::duration<double, std::milli>(now - lf_t0).count());
+            lf_t0 = now;
+        }
+    }
     return gpus_.back().logits;
 }
 
 // ------------------------------ batched prefill ------------------------------
 
+// ling-fast: the re-ordered fast paths (hipBLASLt products, fused attention, wide scan helpers) apply to prompt chunks
+// of LINGFAST_MIN_T tokens or more (512); a shorter chunk takes stock's code, bit for bit
+static bool lf_fast_t(int T) {
+    static const int v = [] { const char* e = std::getenv("LINGFAST_MIN_T"); return e != nullptr ? std::atoi(e) : 512; }();
+    return T >= v;
+}
+
 void Model::gemm_mat(Gpu& gp, const Mat& m, const uint16_t* a16, int T, float* out_f32) {
-    if (!iq::f16_rows(m.type, m.p, m.k, m.n, gp.pf_w16, m.k, gp.s))
-        throw std::runtime_error("prefill: f16_rows failed for type " + std::to_string(m.type));
+    {
+        LFP("  deq.f16_rows", gp.s);
+        if (!iq::f16_rows(m.type, m.p, m.k, m.n, gp.pf_w16, m.k, gp.s))
+            throw std::runtime_error("prefill: f16_rows failed for type " + std::to_string(m.type));
+    }
     const float alpha = 1.0f, beta = 0.0f;
+    LFP("  gemm.blas", gp.s);
+    // ling-fast: the dense products on hipBLASLt's measured-fastest kernel (ds4_lt.cu); LINGFAST_LT=0: hipBLAS as before
+    static const bool lf_lt = [] {
+        const char* e = std::getenv("LINGFAST_LT");
+        if (e != nullptr && e[0] == '0') return false;
+        // (the picks kept between starts: LINGFAST_LT_STORE, else ~/.cache/ling-fast-lt-picks.txt)
+        std::string store;
+        if (const char* st = std::getenv("LINGFAST_LT_STORE")) store = st;
+        else if (const char* h = std::getenv("HOME")) {
+            std::error_code ec;
+            std::filesystem::create_directories(std::string(h) + "/.cache", ec);
+            store = std::string(h) + "/.cache/ling-fast-lt-picks.txt";
+        }
+        if (!store.empty()) maya::ds4::lt::set_store(store.c_str(), "LINGFAST_LT_STORE");
+        return true;
+    }();
+    if (lf_lt && lf_fast_t(T) && maya::ds4::lt::gemm((void*) gp.s, gp.pf_w16, m.n, m.k, a16, m.k, T, out_f32, m.n)) return;
     CKBLAS(cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, m.n, T, m.k, &alpha, gp.pf_w16, CUDA_R_16F, m.k, a16,
                         CUDA_R_16F, m.k, &beta, out_f32, CUDA_R_32F, m.n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
@@ -2583,10 +2707,43 @@ void Model::kda_prefill(Gpu& gp, Layer& l, int T, float* x_io) {
     const float* proj3[3] = {pf_q, pf_k, pf_v};
     const float* cw3[3] = {l.conv_q, l.conv_k, l.conv_v};
     float* out3[3] = {pf_qc, pf_kc, pf_vc};
-    glmb::kda_conv(proj3, cw3, l.conv_state, out3, T, DI, c.d_conv, s);
-    glmb::kda_conv_state(proj3, l.conv_state, T, DI, c.d_conv, s);
+    const size_t lf_st_elems = (size_t) H * (size_t) c.kda_head * (size_t) c.kda_head;
+    const size_t lf_cs_elems = (size_t) 3 * (size_t) DI * (size_t) (c.d_conv - 1);
+    {
+        LFP("  kda.conv", s);
+        glmb::kda_conv(proj3, cw3, l.conv_state, out3, T, DI, c.d_conv, s);
+        // ling-fast: a cut X tokens into this chunk - the conv history as a chunk of X tokens would leave it
+        for (const auto& cut : lf_cur_cuts_) {
+            if (lf_conv_tmp_ == nullptr) CK(cudaMalloc(&lf_conv_tmp_, lf_cs_elems * sizeof(float)));
+            CK(cudaMemcpyAsync(lf_conv_tmp_, l.conv_state, lf_cs_elems * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            glmb::kda_conv_state(proj3, lf_conv_tmp_, cut.first, DI, c.d_conv, s);
+            CK(cudaMemcpyAsync(lf_stage_[(size_t) cut.second].convs[(size_t) lf_cur_ord_].data(), lf_conv_tmp_,
+                               lf_cs_elems * sizeof(float), cudaMemcpyDeviceToHost, s));
+        }
+        glmb::kda_conv_state(proj3, l.conv_state, T, DI, c.d_conv, s);
+    }
 
-    if (T >= 16) {
+    LFP("  kda.rec", s);
+    if (!lf_cur_cuts_.empty()) {
+        // the scan in pieces that end at the cuts (the same token order and sums), the state copied out at each
+        int prev = 0;
+        size_t ci = 0;
+        while (prev < T) {
+            const int end = ci < lf_cur_cuts_.size() ? lf_cur_cuts_[ci].first : T;
+            const int seg = end - prev;
+            if (seg > 0)
+                glmb::kda_rec_split(pf_qc + (size_t) prev * DI, pf_kc + (size_t) prev * DI, pf_vc + (size_t) prev * DI,
+                                    pf_f + (size_t) prev * DI, l.dt_bias, l.ssm_a_neg, c.kda_lb, pf_beta + (size_t) prev * H,
+                                    l.state, pf_g2 + (size_t) prev * DI, l.ssm_norm, c.eps, H, seg,
+                                    gp.pf_x16 + (size_t) prev * DI, s, 4, T);
+            if (ci < lf_cur_cuts_.size()) {
+                CK(cudaMemcpyAsync(lf_stage_[(size_t) lf_cur_cuts_[ci].second].states[(size_t) lf_cur_ord_].data(), l.state,
+                                   lf_st_elems * sizeof(float), cudaMemcpyDeviceToHost, s));
+                ++ci;
+            }
+            prev = end;
+        }
+    } else if (T >= 16) {
         glmb::kda_rec_split(pf_qc, pf_kc, pf_vc, pf_f, l.dt_bias, l.ssm_a_neg, c.kda_lb, pf_beta, l.state, pf_g2,
                             l.ssm_norm, c.eps, H, T, gp.pf_x16, s, 4);
     } else {
@@ -2595,6 +2752,228 @@ void Model::kda_prefill(Gpu& gp, Layer& l, int T, float* x_io) {
     }
     gemm_mat(gp, l.wo, gp.pf_x16, T, gp.pf_out);
     hy::add(x_io, gp.pf_out, (size_t) T * E, s);
+}
+
+// ling-fast: the prompt's attention fused on the matrix cores (scores and probabilities stay in registers / shared
+// memory; the tiled path writes 80 MiB of them a tile pair).  LINGFAST_FLASH: 0 the tiled path, 1 the fused
+// kernel that rounds P to FP16 against each 1024-key tile's maximum as the tiled path does, 2 (default) one pass (P rounded
+// against the running maximum).
+#if defined(MAYA_USE_HIP)
+namespace mla_rdna {
+constexpr int kNope = 128, kRope = 64, kValue = 128;
+constexpr int kWaves = 4, kThreads = 32 * kWaves;
+constexpr int kQueries = 16 * kWaves, kKeys = 32;
+constexpr int kKeyWidth = kNope + kRope;
+constexpr int kKeyLd = kKeyWidth + 8, kPvLd = kKeys + 8;
+
+#if defined(MAYA_RDNA_WMMA)
+using maya::kernels::wmma_f16;
+using maya::kernels::wmma_f8;
+using maya::kernels::wmma_h16;
+using maya::kernels::wmma_row;
+
+__device__ __forceinline__ wmma_h16 load16(const uint16_t* p) {
+    union {
+        uint4 words[2];
+        wmma_h16 frag;
+    } u;
+    u.words[0] = *reinterpret_cast<const uint4*>(p);
+    u.words[1] = *reinterpret_cast<const uint4*>(p + 8);
+    return u.frag;
+}
+
+__device__ __forceinline__ wmma_f8 logits(
+    const wmma_h16 (&q)[kKeyWidth / 16], const uint16_t* key, float scale) {
+    wmma_f8 nope{}, rope{};
+#pragma unroll
+    for (int j = 0; j < kNope / 16; ++j)
+        nope = wmma_f16(q[j], load16(key + 16 * j), nope);
+#pragma unroll
+    for (int j = 0; j < kRope / 16; ++j)
+        rope = wmma_f16(q[kNope / 16 + j], load16(key + kNope + 16 * j), rope);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        nope[i] = nope[i] * scale + rope[i] * scale;
+    return nope;
+}
+
+__device__ __forceinline__ void advance_max(
+    float next, float& old, float& mass, wmma_f8 (&out)[kValue / 16], int row) {
+    if (next == old) return;
+    const float factor = old == -INFINITY ? 0.0f : expf(old - next);
+    mass *= factor;
+#pragma unroll
+    for (int j = 0; j < kValue / 16; ++j)
+        out[j][row] *= factor;
+    old = next;
+}
+#endif
+
+template <bool KeepTileRounding>
+__global__ void __launch_bounds__(kThreads) flash(
+    const uint16_t* __restrict__ qn, const uint16_t* __restrict__ qp,
+    const uint16_t* __restrict__ kn, const uint16_t* __restrict__ kp,
+    const uint16_t* __restrict__ v, int T, int pos0, int k0, int BK,
+    int first_q_block, float scale, float* __restrict__ m,
+    float* __restrict__ l, float* __restrict__ o) {
+#if defined(MAYA_RDNA_WMMA)
+    __shared__ __align__(16) uint16_t ks[kKeys][kKeyLd];
+    __shared__ __align__(16) uint16_t vs[kValue][kPvLd];
+    __shared__ __align__(16) uint16_t ps[kWaves][16][kPvLd];
+
+    const int tid = threadIdx.x, wave = tid / 32;
+    const int col = tid & 15, half = (tid & 31) / 16;
+    const int h = blockIdx.y;
+    const int qbase = (first_q_block + static_cast<int>(blockIdx.x)) * kQueries;
+    const int wave_q = qbase + wave * 16;
+    const int qend = min(T, qbase + kQueries);
+    const int visible_keys = min(BK, pos0 + qend - k0);
+    if (visible_keys <= 0) return;  // CTA-uniform
+
+    const size_t qhead = static_cast<size_t>(h) * T;
+    const size_t khead = static_cast<size_t>(h) * BK;
+    const int qr = wave_q + col;
+    wmma_h16 query[kKeyWidth / 16];
+#pragma unroll
+    for (int j = 0; j < kNope / 16; ++j)
+        query[j] = qr < T ? load16(qn + (qhead + qr) * kNope + 16 * j)
+                          : wmma_h16{};
+#pragma unroll
+    for (int j = 0; j < kRope / 16; ++j)
+        query[kNope / 16 + j] =
+            qr < T ? load16(qp + (qhead + qr) * kRope + 16 * j) : wmma_h16{};
+
+    wmma_f8 out[kValue / 16];
+    float maxval[8], mass[8], tile_max[8], tile_mass[8] = {};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int q = wave_q + wmma_row(i, half);
+        const size_t row = qhead + q;
+        maxval[i] = q < T ? m[row] : -INFINITY;
+        mass[i] = q < T ? l[row] : 0.0f;
+        tile_max[i] = maxval[i];
+#pragma unroll
+        for (int d = 0; d < kValue / 16; ++d)
+            out[d][i] = q < T ? o[row * kValue + 16 * d + col] : 0.0f;
+    }
+
+    for (int pass = KeepTileRounding ? 0 : 1; pass < 2; ++pass) {
+        for (int kb = 0; kb < visible_keys; kb += kKeys) {
+            // Every wave has finished consuming the previous LDS tile.
+            __syncthreads();
+
+            constexpr int kVectorsPerKey = kKeyWidth / 8;
+            for (int i = tid; i < kKeys * kVectorsPerKey; i += kThreads) {
+                const int r = i / kVectorsPerKey;
+                const int d = (i % kVectorsPerKey) * 8;
+                const int key = kb + r;
+                uint4 bits{};
+                if (key < visible_keys) {
+                    const uint16_t* src =
+                        d < kNope ? kn + (khead + key) * kNope + d
+                                  : kp + static_cast<size_t>(key) * kRope + d - kNope;
+                    bits = *reinterpret_cast<const uint4*>(src);
+                }
+                *reinterpret_cast<uint4*>(&ks[r][d]) = bits;
+            }
+            if (pass == 1) {
+                // Consecutive lanes read consecutive value dimensions.
+                for (int i = tid; i < kKeys * kValue; i += kThreads) {
+                    const int r = i / kValue, d = i % kValue;
+                    const int key = kb + r;
+                    vs[d][r] = key < visible_keys
+                        ? v[(khead + key) * kValue + d] : 0;
+                }
+            }
+            __syncthreads();
+
+            wmma_f8 score0 = logits(query, ks[col], scale);
+            wmma_f8 score1 = logits(query, ks[16 + col], scale);
+
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = wmma_row(i, half);
+                const int q = wave_q + r;
+                const int j0 = kb + col, j1 = j0 + 16;
+                const bool live0 = q < T && j0 < visible_keys &&
+                                   k0 + j0 <= pos0 + q;
+                const bool live1 = q < T && j1 < visible_keys &&
+                                   k0 + j1 <= pos0 + q;
+
+                if (!KeepTileRounding || pass == 0) {
+                    float mx = fmaxf(live0 ? score0[i] : -INFINITY,
+                                     live1 ? score1[i] : -INFINITY);
+#pragma unroll
+                    for (int shift = 1; shift < 16; shift *= 2)
+                        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, shift));
+
+                    if (pass == 0) {
+                        tile_max[i] = fmaxf(tile_max[i], mx);
+                    } else {
+                        advance_max(fmaxf(maxval[i], mx), maxval[i], mass[i], out, i);
+                    }
+                }
+
+                if (pass == 1) {
+                    const float p0 = live0 ? expf(score0[i] - maxval[i]) : 0.0f;
+                    const float p1 = live1 ? expf(score1[i] - maxval[i]) : 0.0f;
+                    ps[wave][r][col] = __builtin_bit_cast(uint16_t, (_Float16) p0);
+                    ps[wave][r][16 + col] = __builtin_bit_cast(uint16_t, (_Float16) p1);
+
+                    float sum = p0 + p1;
+#pragma unroll
+                    for (int shift = 1; shift < 16; shift *= 2)
+                        sum += __shfl_xor_sync(0xffffffffu, sum, shift);
+                    if constexpr (KeepTileRounding) tile_mass[i] += sum;
+                    else mass[i] += sum;
+                }
+            }
+
+            if (pass == 1) {
+                __syncthreads();
+#pragma unroll
+                for (int kk = 0; kk < kKeys; kk += 16) {
+                    const wmma_h16 p = load16(&ps[wave][col][kk]);
+#pragma unroll
+                    for (int d = 0; d < kValue / 16; ++d)
+                        out[d] = wmma_f16(p, load16(&vs[16 * d + col][kk]), out[d]);
+                }
+            }
+        }
+
+        if (pass == 0) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                advance_max(tile_max[i], maxval[i], mass[i], out, i);
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int q = wave_q + wmma_row(i, half);
+        if (q >= T || pos0 + q < k0) continue;
+        const size_t row = qhead + q;
+#pragma unroll
+        for (int d = 0; d < kValue / 16; ++d)
+            o[row * kValue + 16 * d + col] = out[d][i];
+        if (col == 0) {
+            m[row] = maxval[i];
+            l[row] = mass[i] + tile_mass[i];
+        }
+    }
+#else
+    __builtin_trap();
+#endif
+}
+}  // namespace mla_rdna
+#endif
+
+static int lf_flash_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("LINGFAST_FLASH");
+        return e != nullptr ? std::atoi(e) : 2;
+    }();
+    return v;
 }
 
 void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const int* mrope_pos, int mrope_stride) {
@@ -2684,7 +3063,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     }
 
     // ---- Unabsorbed Tiled cuBLAS Dense MLA ----
-    const int BQ_tile = std::min(T, 256);
+    const int BQ_tile = std::min(T, lf_bq_tile());
     const int BK_tile = std::min(S_total, 1024);
 
     uint8_t* curp = (uint8_t*) gp.pf_tmp;
@@ -2731,6 +3110,19 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     if (!iq::f16_rows(l.wvb.type, l.wvb.p, KL, VH * H, wvb16, KL, s))
         throw std::runtime_error("mla prefill: v_b f16_rows failed");
 
+#if defined(MAYA_USE_HIP)
+    bool fuse_mla = false;
+    if (lf_flash_mode() != 0 && lf_fast_t(T)) {
+        cudaDeviceProp arch{};
+        CK(cudaGetDeviceProperties(&arch, gp.dev));
+        fuse_mla = std::strncmp(arch.gcnArchName, "gfx11", 5) == 0 && H == 32 && QN == mla_rdna::kNope &&
+                   R == mla_rdna::kRope && VH == mla_rdna::kValue;
+    }
+#endif
+#if !defined(MAYA_USE_HIP)
+    const bool fuse_mla = false;
+#endif
+    auto lf_attn = [&](bool use_fuse) {
     k::mla_init_state(m_buf, l_buf, O_acc, H, T, VH, s);
 
     const float one = 1.0f, zero = 0.0f;
@@ -2740,6 +3132,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     // chunks; it is written by the same GEMM as the scratch tile, so the same bits
     const bool kvr = l.kvr_slot >= 0 && gp.kvr_buf != nullptr && BK_tile == kv_reuse::kTile;
     const size_t kvr_tb = kv_reuse::tile_bytes(H, QN, VH);
+    LFP("  mla.attnloop", s);
     for (int k0 = 0; k0 < S_total; k0 += BK_tile) {
         const int BK = std::min(BK_tile, S_total - k0);
         const int tile = k0 / BK_tile;
@@ -2760,6 +3153,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
                 lat16_cur = (const uint16_t*) l.lat + (size_t) k0 * KL;
             }
 
+            LFP("    mla.expand", s);
             // Expand K_nope[H, BK, QN] = wkb[H, KL, QN]^T_col * lat[BK, KL]
             CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, QN, BK, KL, &one, wkb16, CUDA_R_16F,
                                               QN, (long long) KL * QN, lat16_cur, CUDA_R_16F, KL, 0LL, &zero,
@@ -2775,23 +3169,57 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
 
         const uint16_t* kpe_cur = l.k_pe + (size_t) k0 * R;
 
+#if defined(MAYA_USE_HIP)
+        if (fuse_mla && use_fuse) {
+            LFP("    mla.flash", s);
+            const int first = std::max(0, k0 - pos0) / mla_rdna::kQueries;
+            const int end = (T + mla_rdna::kQueries - 1) / mla_rdna::kQueries;
+            if (first < end) {
+                const dim3 grid((unsigned) (end - first), (unsigned) H);
+                if (lf_flash_mode() == 2)
+                    mla_rdna::flash<false><<<grid, mla_rdna::kThreads, 0, s>>>(q_nope16, q_pe16, K_nope_cur, kpe_cur, V_cur, T,
+                                                                               pos0, k0, BK, first, scale, m_buf, l_buf, O_acc);
+                else
+                    mla_rdna::flash<true><<<grid, mla_rdna::kThreads, 0, s>>>(q_nope16, q_pe16, K_nope_cur, kpe_cur, V_cur, T,
+                                                                              pos0, k0, BK, first, scale, m_buf, l_buf, O_acc);
+                CK(cudaGetLastError());
+            }
+            continue;
+        }
+#endif
+
         for (int q0 = 0; q0 < T; q0 += BQ_tile) {
             const int BQ = std::min(BQ_tile, T - q0);
             if (pos0 + q0 + BQ - 1 < k0) continue;   // strictly upper-triangular causal skip
 
             // S[H, BQ, BK] = scale * (K_nope @ Q_nope^T + K_pe @ Q_pe^T)
+            {
+            LFP("    mla.score", s);
+            // ling-fast: hipBLASLt's measured-fastest batched kernel first (lf_lt.cu), hipBLAS where it does not take it
+            if (!lf_fast_t(T) || !lf::lt::gemm_batched((void*) s, true, false, BK, BQ, QN, scale, K_nope_cur, QN, (long long) BK * QN,
+                                      q_nope16 + (size_t) q0 * QN, QN, (long long) T * QN, 0.0f, S_buf, BK,
+                                      (long long) BQ * BK, H))
             CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, BK, BQ, QN, &scale, K_nope_cur,
                                               CUDA_R_16F, QN, (long long) BK * QN, q_nope16 + (size_t) q0 * QN,
                                               CUDA_R_16F, QN, (long long) T * QN, &zero, S_buf, CUDA_R_32F, BK,
                                               (long long) BQ * BK, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            if (!lf_fast_t(T) || !lf::lt::gemm_batched((void*) s, true, false, BK, BQ, R, scale, kpe_cur, R, 0LL,
+                                      q_pe16 + (size_t) q0 * R, R, (long long) T * R, 1.0f, S_buf, BK,
+                                      (long long) BQ * BK, H))
             CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, BK, BQ, R, &scale, kpe_cur, CUDA_R_16F,
                                               R, 0LL, q_pe16 + (size_t) q0 * R, CUDA_R_16F, R, (long long) T * R, &one,
                                               S_buf, CUDA_R_32F, BK, (long long) BQ * BK, H, CUBLAS_COMPUTE_32F,
                                               CUBLAS_GEMM_DEFAULT));
-
+            }
+            {
+            LFP("    mla.softmax", s);
             k::mla_online_softmax(S_buf, H, T, q0, BQ, k0, BK, pos0, m_buf, l_buf, O_acc, VH, P16_buf, s);
+            }
+            LFP("    mla.pv", s);
 
             // O_acc[H, q0..q0+BQ, VH] += V[H, BK, VH] * P16[H, BQ, BK]
+            if (!lf_fast_t(T) || !lf::lt::gemm_batched((void*) s, false, false, VH, BQ, BK, 1.0f, V_cur, VH, (long long) BK * VH, P16_buf,
+                                      BK, (long long) BQ * BK, 1.0f, O_acc + (size_t) q0 * VH, VH, (long long) T * VH, H))
             CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, VH, BQ, BK, &one, V_cur, CUDA_R_16F, VH,
                                               (long long) BK * VH, P16_buf, CUDA_R_16F, BK, (long long) BQ * BK, &one,
                                               O_acc + (size_t) q0 * VH, CUDA_R_32F, VH, (long long) T * VH, H,
@@ -2799,6 +3227,39 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         }
     }
 
+    };
+    lf_attn(true);
+    // ling-fast: LINGFAST_FLASH_CHECK=1 - the fused kernel's rows against the tiled path's on the same inputs (the first
+    // 24 attention calls of the process), the largest difference of the gated FP16 output printed
+    static const bool lf_check = [] { const char* e = std::getenv("LINGFAST_FLASH_CHECK"); return e != nullptr && e[0] == '1'; }();
+    static int lf_checked = 0;
+    if (lf_check && fuse_mla && lf_checked < 24) {
+        ++lf_checked;
+        const size_t ne = (size_t) T * H * VH;
+        std::vector<uint16_t> ha(ne), hb(ne);
+        k::mla_o_finalize_gate(O_acc, l_buf, pf_gate, T, H, VH, gp.pf_x16, s);
+        CK(cudaMemcpyAsync(ha.data(), gp.pf_x16, ne * 2, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        lf_attn(false);
+        k::mla_o_finalize_gate(O_acc, l_buf, pf_gate, T, H, VH, gp.pf_x16, s);
+        CK(cudaMemcpyAsync(hb.data(), gp.pf_x16, ne * 2, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        double max_d = 0.0, max_v = 0.0, sum_d = 0.0, sum_v = 0.0;
+        size_t at = 0;
+        for (size_t e = 0; e < ne; ++e) {
+            const double x = (double) (float) __builtin_bit_cast(_Float16, ha[e]);
+            const double y = (double) (float) __builtin_bit_cast(_Float16, hb[e]);
+            const double dlt = std::fabs(x - y);
+            if (dlt > max_d) { max_d = dlt; at = e; }
+            max_v = std::max(max_v, std::fabs(y));
+            sum_d += dlt;
+            sum_v += std::fabs(y);
+        }
+        std::fprintf(stderr, "lf flash-check: T=%d pos0=%d max|d|=%.3e (at token %zu head %zu dim %zu) max|v|=%.3e "
+                             "mean|d|/mean|v|=%.3e\n", T, pos0, max_d, at / ((size_t) H * VH), at / VH % H, at % VH, max_v,
+                     sum_v > 0 ? sum_d / sum_v : 0.0);
+        return (void) (gemm_mat(gp, l.wom, gp.pf_x16, T, gp.pf_out), hy::add(x_io, gp.pf_out, (size_t) T * E, s));
+    }
     k::mla_o_finalize_gate(O_acc, l_buf, pf_gate, T, H, VH, gp.pf_x16, s);
     gemm_mat(gp, l.wom, gp.pf_x16, T, gp.pf_out);
     hy::add(x_io, gp.pf_out, (size_t) T * E, s);
@@ -2856,9 +3317,14 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         int* ids_t = mb.ids + (size_t) t0 * NU;
         float* w_t = mb.w + (size_t) t0 * NU;
         float* pf_rlog = gp.pf_tmp;
+        LFP("  moe.router", s);
         hy::rmsnorm(x_t, (size_t) E, T, E, l.ffn_norm, c.eps, cur_t, (size_t) E, s);
         if (l.router_type == 0) {
             const float alpha = 1.0f, beta = 0.0f;
+            // (measured 12-03: hipBLASLt's best FP32 kernel 22 ms a layer at 16K rows, sgemm ~20 ms - off unless LINGFAST_ROUTER_LT=1)
+            static const bool lf_rt = [] { const char* e = std::getenv("LINGFAST_ROUTER_LT"); return e != nullptr && e[0] == '1'; }();
+            if (!(lf_rt && lf_fast_t(T) &&
+                  lf::lt::gemm_f32_tn((void*) s, NE, T, E, (const float*) l.router_w, E, cur_t, E, pf_rlog, NE)))
             CKBLAS(cublasSgemm(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, NE, T, E, &alpha, (const float*) l.router_w, E, cur_t,
                                E, &beta, pf_rlog, NE));
         } else {
@@ -2964,7 +3430,10 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         const float* w_p = gb.w + (size_t) t0 * NU;
         const float* cur_p = gb.cur + (size_t) t0 * E;
         float* moe_p = gb.moe + (size_t) t0 * E;
-        hy::moe_sort(ids_p, T_sub, NU, NE, g.pf_bounds, gb.tok, gb.row_of, g.s, slot_map, nullptr, n_slots);
+        {
+            LFP("  moe.sort", g.s);
+            hy::moe_sort(ids_p, T_sub, NU, NE, g.pf_bounds, gb.tok, gb.row_of, g.s, slot_map, nullptr, n_slots);
+        }
         if (max_rows <= 0) {
             k::max_rows_from_bounds(g.pf_bounds, n_slots, g.d_max_rows, g.s);
             CK(cudaMemcpyAsync(g.h_max_rows, g.d_max_rows, sizeof(int), cudaMemcpyDeviceToHost, g.s));
@@ -2997,7 +3466,17 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         if (l.mixed_gu()) a.graw = y;
         a.td = l.etd;
         a.act = iq::kActSwiglu;
-        if (!iq::set_gate_up(a, g.s)) throw std::runtime_error("moe prefill: set_gate_up failed");
+        {
+            LFP("  moe.gate_up", g.s);
+            // ling-fast: the rows as FP16 too (the same __float2half_rn the tile does itself: the same bits), so the
+            // tensor-core tiles load 8 values at once instead of converting each; LINGFAST_GUX16=0: as before
+            static const bool lf_x16 = [] { const char* e = std::getenv("LINGFAST_GUX16"); return e == nullptr || e[0] != '0'; }();
+            if (lf_x16 && T_sub <= P && g.pf_x16 != nullptr) {
+                hy::to_f16(cur_p, (size_t) E, T_sub, E, g.pf_x16, (size_t) E, g.s);
+                a.xh = g.pf_x16;
+            }
+            if (!iq::set_gate_up(a, g.s)) throw std::runtime_error("moe prefill: set_gate_up failed");
+        }
         iq::SetArgs d = a;
         d.xf = nullptr;
         d.idx = nullptr;
@@ -3006,7 +3485,11 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         d.h = nullptr;
         d.y = y;
         d.ldo = E;
-        if (!iq::set_down(d, g.s)) throw std::runtime_error("moe prefill: set_down failed");
+        {
+            LFP("  moe.down", g.s);
+            if (!iq::set_down(d, g.s)) throw std::runtime_error("moe prefill: set_down failed");
+        }
+        LFP("  moe.combine", g.s);
         hy::moe_combine(y, gb.row_of, w_p, T_sub, NU, E, moe_p, g.s, accumulate);
     };
 
@@ -3434,7 +3917,9 @@ void Model::kv_reuse_begin(int pos0, int n) {
             cudaGetLastError();
             continue;
         }
-        if (prop.integrated) continue;   // an APU's "VRAM" is the RAM the experts and the page cache use
+        // ling-fast: on by default on an APU too (the plan below takes only memory left free); LINGFAST_KVR=0: as before
+        static const bool lf_kvr = [] { const char* e = std::getenv("LINGFAST_KVR"); return e == nullptr || e[0] != '0'; }();
+        if (prop.integrated && !lf_kvr) continue;   // an APU's "VRAM" is the RAM the experts and the page cache use
         size_t fb = 0, tb = 0;
         if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
             cudaGetLastError();
@@ -3467,6 +3952,17 @@ void Model::kv_reuse_begin(int pos0, int n) {
 const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<float>* all_logits_host,
                             const std::function<bool(int, int)>& on_progress,
                             const std::atomic<bool>* stop_flag) {
+    // ling-fast: LINGFAST_DUMP_IDS=<dir> writes each prompt's token ids (ids-N.txt; a prompt read in pieces appends),
+    // for replaying the same prompts through the engine's own command line (the quality check)
+    if (const char* dd = std::getenv("LINGFAST_DUMP_IDS")) {
+        static int lf_dump_n = 0;
+        if (pos0 == 0) ++lf_dump_n;
+        const std::string path = std::string(dd) + "/ids-" + std::to_string(lf_dump_n) + ".txt";
+        if (FILE* f = std::fopen(path.c_str(), pos0 == 0 ? "w" : "a")) {
+            for (int t = 0; t < n; ++t) std::fprintf(f, "%d\n", tokens[t]);
+            std::fclose(f);
+        }
+    }
     wait_warmup();
     if (n <= 0) throw std::runtime_error("prefill: empty prompt");
     for (int i = 0; i < n; ++i) check_token_id(tokens[i], "prefill");
@@ -3725,8 +4221,20 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                 const int T = std::min(P, B - t0);
                 float* x_t = x_buf + (size_t) t0 * E;
                 hy::rmsnorm(x_t, (size_t) E, T, E, l.attn_norm, c.eps, gp.pf_cur, (size_t) E, gp.s);
-                if (l.kda) kda_prefill(gp, l, T, x_t);
-                else mla_prefill(gp, l, T, cp0 + t0, x_t, use_mrope ? (gp.d_mrope_pos + (cp0 - pos0) + t0) : nullptr, use_mrope ? n : 0);
+                LFP(l.kda ? "kda.total" : "mla.total", gp.s);
+                if (l.kda) {
+                    lf_cur_cuts_.clear();
+                    if (!lf_cuts_.empty()) {
+                        for (size_t ci = 0; ci < lf_cuts_.size(); ++ci) {
+                            const int rel = lf_cuts_[ci] - (cp0 + t0);
+                            if (rel > 0 && rel <= T) lf_cur_cuts_.emplace_back(rel, (int) ci);
+                        }
+                        lf_cur_ord_ = 0;
+                        for (int j = 0; j < il; ++j) lf_cur_ord_ += c.kda[j] ? 1 : 0;
+                    }
+                    kda_prefill(gp, l, T, x_t);
+                    lf_cur_cuts_.clear();
+                } else mla_prefill(gp, l, T, cp0 + t0, x_t, use_mrope ? (gp.d_mrope_pos + (cp0 - pos0) + t0) : nullptr, use_mrope ? n : 0);
             }
             if (il < c.n_dense_lead) {
                 for (int t0 = 0; t0 < B; t0 += P) {
@@ -3736,6 +4244,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                     ffn_dense_prefill(gp, l, il, T, x_t);
                 }
             } else {
+                LFP("moe.total", gp.s);
                 ffn_moe_prefill_macro(gi, l, il, B, is_last, layer_borrowed[(size_t) il], local_mb);
             }
         }
@@ -4025,10 +4534,13 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     if (mtp_loaded_) {
         if ((int) mtp_tokens_.size() < pos0 + n) mtp_tokens_.resize((size_t) (pos0 + n), 0);
         for (int i = 0; i < n; ++i) mtp_tokens_[(size_t) (pos0 + i)] = tokens[i];
+        lf_sv_add(tokens, n);
+        LFP("mtp.prefill", gpus_.back().s);
         mtp_prefill_prompt(tokens, n, pos0);
     }
     {
         const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf_start).count();
+        lfprof::dump("prefill", pf_ms);
         std::ostringstream vbefore, vafter;
         vbefore.setf(std::ios::fixed); vbefore.precision(2);
         vafter.setf(std::ios::fixed); vafter.precision(2);
@@ -4080,7 +4592,10 @@ void Model::kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
     j[3] = mk(l.wf, gp.f, l.dt_bias);
     j[4] = mk(l.wbeta, beta_buf);
     j[5] = mk(l.wg, gp.g2);
+    { LFPW("w.kda.mv6", s);
     if (!iq::mv(j, 6, s)) throw std::runtime_error("kda_win: type not supported");
+    }
+    LFPW("w.kda.rest", s);
 
     k::kda_prep_window(q_buf, k_buf, v_buf, gp.f, l.conv_q, l.conv_k, l.conv_v, l.conv_state, l.conv_bak, l.ssm_a,
                        c.kda_lb, c.eps, W, H, c.kda_head, c.d_conv, gp.qc, kc_buf, vc_buf, g1_buf, s);
@@ -4191,12 +4706,14 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         CK(cudaEventRecord(gp.ev_sh, gp.s_copy));
     }
 
+    { LFPW("w.moe.router", s);
     if (l.router_type == 0)
         hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
     else
         hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
     last_kernel_ = "router_grouped_win";
     k::router_grouped(gp.rlog, l.rb_dev, W, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids, gp.d_w, s, gp.d_route_err);
+    }
 
     hy::dup_rows_q8(gp.xq, gp.xd, W, E, gp.x2q, gp.x2d, s);
     iq::Args a;
@@ -4224,11 +4741,20 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     const int groups = std::min(W * NU, c.n_expert);
 
     if (l.n_res == c.n_expert) {
+        { LFPW("w.moe.group", s);
         hy::group_experts(gp.d_ids, W, NU, c.n_expert, l.fl.vram, l.blob, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups, s);
+        }
+        { LFPW("w.moe.gate_up", s);
         if (!iq::gate_up(a, groups, W, s)) throw std::runtime_error("moe_win: gate_up failed");
+        }
+        { LFPW("w.moe.q8rows", s);
         if (o_.lane_parity) k::q8k_rows(gp.eh, W * 16, FE, gp.ehq, gp.ehd, s);
         else hy::q8_rows(gp.eh, (size_t) FE, W * 16, FE, gp.ehq, gp.ehd, s);
+        }
+        { LFPW("w.moe.down", s);
         if (!iq::down(a, groups, W, s)) throw std::runtime_error("moe_win: down failed");
+        }
+        LFPW("w.moe.sum+shared", s);
         hy::moe_sum(gp.part, W, NU, E, gp.d_w, gp.moe, s);
         CK(cudaStreamWaitEvent(s, gp.ev_sh, 0));
         finish_add();
@@ -4405,9 +4931,12 @@ void Model::decode_segment_win(int gi, int W, bool capture_safe) {
     for (int il = gp.l0; il < gp.l1; ++il) {
         Layer& l = layers_[(size_t) il];
         if (!normed) hy::rmsnorm(gp.x, (size_t) E, W, E, l.attn_norm, c.eps, gp.cur, (size_t) E, s, {gp.xq, gp.xd});
-        if (l.kda) kda_decode_win(gp, l, il, W, false);
-        else mla_decode_win(gp, l, il, W, false);
+        if (l.kda) { LFPW("w.kda", s); kda_decode_win(gp, l, il, W, false); }
+        else { LFPW("w.mla", s); mla_decode_win(gp, l, il, W, false); }
+        { LFPW("w.norm", s);
         k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, W, E, c.eps, gp.cur, gp.xq, gp.xd, s);
+        }
+        LFPW("w.ffn", s);
         const float* next_norm = nullptr;
         if (!o_.repeatable && !o_.lane_parity) {
             if (il + 1 < gp.l1) next_norm = layers_[(size_t) (il + 1)].attn_norm;
@@ -4422,6 +4951,7 @@ void Model::decode_segment_win(int gi, int W, bool capture_safe) {
         if (!normed) hy::rmsnorm(gp.x, (size_t) E, W, E, out_norm_, c.eps, gp.cur, (size_t) E, s, {gp.xq, gp.xd});
         iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, W, gp.xq, gp.xd, gp.logits, (size_t) out_w_.n,
                     nullptr, 1.0f};
+        LFPW("w.head", s);
         if (!iq::mv(&j, 1, s)) throw std::runtime_error("output_win: type not supported");
     }
 }
@@ -4491,6 +5021,7 @@ void Model::commit_window(int n_accept, int W, int pos0, const int* tokens) {
     if (mtp_loaded_) {
         if ((int) mtp_tokens_.size() < pos0 + n_accept) mtp_tokens_.resize((size_t) (pos0 + n_accept), 0);
         for (int t = 0; t < n_accept; ++t) mtp_tokens_[(size_t) (pos0 + t)] = tokens[t];
+        lf_sv_add(tokens, n_accept, true);
     }
 }
 
@@ -4572,9 +5103,16 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
         if (p + 1 >= (int) mtp_tokens_.size()) break;
         const float* h_p = mtp_.hring + (size_t) (p % MtpWeights::kRing) * E;
         const int next_t = mtp_tokens_[(size_t) (p + 1)];
-        (void) mtp_step(h_p, next_t, p + 1);
+        static const bool lf_kv_only = [] { const char* e = std::getenv("LINGFAST_MTP_CATCHUP"); return e == nullptr || e[0] != '0'; }();
+        (void) mtp_step(h_p, next_t, p + 1, lf_kv_only);
     }
 
+    lf_sv_init();
+    // (text the list does not cover - another language, say - shows as answer tokens that were not in it: the full
+    //  head takes over until the list has caught up)
+    lf_sv_use_ = lf_sv_on_ && draft_logits_out == nullptr && !lf_sv_ids_.empty() && lf_sv_miss_ < 0.15f;
+    if (lf_sv_use_) lf_sv_flush();
+    const int head_n = lf_sv_use_ ? (int) lf_sv_ids_.size() : c_.vocab;
     int cur_tok = base_tok;
     const float* cur_h = mtp_.hring + (size_t) ((base_pos - 1) % MtpWeights::kRing) * E;
     float cum_p = 1.0f;
@@ -4583,12 +5121,16 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
         if (p_mtp >= o_.ctx - 1) break;
         const float* lg = mtp_step(cur_h, cur_tok, p_mtp);
         set_dev(gl.dev);
-        k::top1_prob_f32(lg, c_.vocab, gl.d_arg_val, gl.d_arg_idx, gl.d_top_pair, gl.s);
+        k::top1_prob_f32(lg, head_n, gl.d_arg_val, gl.d_arg_idx, gl.d_top_pair, gl.s);
         CK(cudaMemcpyAsync(gl.h_top_pair, gl.d_top_pair, 2 * sizeof(float), cudaMemcpyDeviceToHost, gl.s));
         CK(cudaStreamSynchronize(gl.s));
         int id = 0;
         std::memcpy(&id, &gl.h_top_pair[0], sizeof(int));
         const float prob = gl.h_top_pair[1];
+        if (lf_sv_use_) {
+            if (id < 0 || id >= head_n) break;
+            id = lf_sv_ids_[(size_t) id];
+        }
         if (id < 0 || id >= c_.vocab || !std::isfinite(prob)) break;
         if (i == 0 && floor0 > 0.0f && prob < floor0) break;
         cum_p *= prob;
@@ -4606,12 +5148,92 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
         cur_h = mtp_.h_tmp;
         cur_tok = id;
     }
+    lf_sv_use_ = false;
     mtp_done_ = base_pos;
+}
+
+// ling-fast: the draft head over a short vocabulary.  The full output matrix is 157K rows (~400 MB read per draft
+// step, most of the step); the draft only has to guess the next token, and the guess is checked by the main model, so
+// the head reads the rows of a seed list plus every token of the current context instead.  LINGFAST_DRAFT_VOCAB=
+// <cap>[,<seed file of token ids>] turns it on; unset or 0 = the full head (stock).
+void Model::lf_sv_init() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    const char* e = std::getenv("LINGFAST_DRAFT_VOCAB");
+    if (e == nullptr || std::atoi(e) <= 0 || !mtp_loaded_ || gpus_.size() != 1) return;
+    lf_sv_cap_ = std::min(std::max(std::atoi(e), 256), c_.vocab);
+    Gpu& gl = gpus_.back();
+    set_dev(gl.dev);
+    CK(cudaMalloc(&lf_sv_w_, (size_t) lf_sv_cap_ * out_w_.ld));
+    CK(cudaMalloc(&lf_sv_pairs_, (size_t) lf_sv_cap_ * 2 * sizeof(int)));
+    lf_sv_slot_.assign((size_t) c_.vocab, -1);
+    lf_sv_ids_.reserve((size_t) lf_sv_cap_);
+    lf_sv_on_ = true;
+    if (const char* comma = std::strchr(e, ',')) {
+        if (FILE* f = std::fopen(comma + 1, "r")) {
+            std::vector<int> seed;
+            int id = 0;
+            while ((int) seed.size() < lf_sv_cap_ * 3 / 4 && std::fscanf(f, "%d", &id) == 1) seed.push_back(id);
+            std::fclose(f);
+            lf_sv_add(seed.data(), (int) seed.size());
+        } else {
+            std::fprintf(stderr, "ling-fast: draft vocabulary seed file not readable: %s\n", comma + 1);
+        }
+    }
+    lf_sv_seed_ = (int) lf_sv_ids_.size();
+    // tokens seen before the first draft (the prompt)
+    lf_sv_add(mtp_tokens_.data(), (int) mtp_tokens_.size());
+    std::fprintf(stderr, "ling-fast: draft head short vocabulary on, %d rows (%d seed)\n", lf_sv_cap_, lf_sv_seed_);
+}
+
+void Model::lf_sv_add(const int* ids, int n, bool generated) {
+    if (!lf_sv_on_) return;
+    for (int i = 0; i < n; ++i) {
+        const int id = ids[i];
+        if (id < 0 || id >= c_.vocab) continue;
+        const bool have = lf_sv_slot_[(size_t) id] >= 0;
+        if (generated) lf_sv_miss_ = 0.97f * lf_sv_miss_ + (have ? 0.0f : 0.03f);
+        if (have) continue;
+        int slot;
+        if ((int) lf_sv_ids_.size() < lf_sv_cap_) {
+            slot = (int) lf_sv_ids_.size();
+            lf_sv_ids_.push_back(id);
+        } else {
+            // full: replace the oldest context token, never a seed row
+            const int dyn = lf_sv_cap_ - lf_sv_seed_;
+            if (dyn <= 0) return;
+            slot = lf_sv_seed_ + lf_sv_ring_;
+            lf_sv_ring_ = (lf_sv_ring_ + 1) % dyn;
+            lf_sv_slot_[(size_t) lf_sv_ids_[(size_t) slot]] = -1;
+            lf_sv_ids_[(size_t) slot] = id;
+            // a pending copy into this slot is superseded
+            for (size_t j = 0; j + 1 < lf_sv_pend_.size(); j += 2)
+                if (lf_sv_pend_[j] == slot) lf_sv_pend_[j + 1] = id;
+        }
+        lf_sv_slot_[(size_t) id] = slot;
+        lf_sv_pend_.push_back(slot);
+        lf_sv_pend_.push_back(id);
+    }
+}
+
+void Model::lf_sv_flush() {
+    if (lf_sv_pend_.empty()) return;
+    Gpu& gl = gpus_.back();
+    set_dev(gl.dev);
+    const size_t cap2 = (size_t) lf_sv_cap_ * 2;
+    for (size_t o = 0; o < lf_sv_pend_.size(); o += cap2) {
+        const size_t m = std::min(cap2, lf_sv_pend_.size() - o);
+        CK(cudaMemcpyAsync(lf_sv_pairs_, lf_sv_pend_.data() + o, m * sizeof(int), cudaMemcpyHostToDevice, gl.s));
+        CK(cudaStreamSynchronize(gl.s));
+        k::lf_gather_rows(out_w_.p, lf_sv_w_, lf_sv_pairs_, (int) (m / 2), out_w_.ld, gl.s);
+    }
+    lf_sv_pend_.clear();
 }
 
 // ------------------------------ MTP block ------------------------------
 
-const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) {
+const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos, bool kv_only) {
     if (!mtp_loaded_) throw std::runtime_error("mtp_step called without --mtp");
     check_token_id(next_token, "mtp_step");
     const Config& c = c_;
@@ -4638,12 +5260,16 @@ const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) 
 
     hy::rmsnorm(gl.x, (size_t) E, 1, E, mtp_.layer.attn_norm, c.eps, gl.cur, (size_t) E, gl.s, {gl.xq, gl.xd});
     mla_decode(gl, mtp_.layer, c.n_layers, false);
+    // ling-fast: a catch-up position is replayed for the draft block's K/V row only - its FFN and the vocabulary head
+    // (most of the step's bytes) feed nothing
+    if (kv_only) return nullptr;
     hy::rmsnorm(gl.x, (size_t) E, 1, E, mtp_.layer.ffn_norm, c.eps, gl.cur, (size_t) E, gl.s, {gl.xq, gl.xd});
     ffn_moe_decode(gl, mtp_.layer, c.n_layers, false);
 
     hy::rmsnorm(gl.x, (size_t) E, 1, E, mtp_.out_norm, c.eps, gl.hn, (size_t) E, gl.s, {gl.xq, gl.xd});
-    iq::MvJob outj{out_w_.p, out_w_.ld, out_w_.type, E, c.vocab, 1, gl.xq, gl.xd, gl.logits, (size_t) c.vocab, nullptr,
-                   1.0f};
+    const int head_n = lf_sv_use_ ? (int) lf_sv_ids_.size() : c.vocab;
+    iq::MvJob outj{lf_sv_use_ ? lf_sv_w_ : out_w_.p, out_w_.ld, out_w_.type, E, head_n, 1, gl.xq, gl.xd, gl.logits,
+                   (size_t) head_n, nullptr, 1.0f};
     if (!iq::mv(&outj, 1, gl.s)) throw std::runtime_error("mtp: output failed");
     return gl.logits;
 }
@@ -4862,8 +5488,29 @@ size_t Model::kda_snapshot_bytes() const {
     return n_kda * (st_elems + cs_elems) * sizeof(float);
 }
 
+bool Model::lf_can_stage_cuts() const {
+    static const bool on = [] { const char* e = std::getenv("LINGFAST_CUTS"); return e == nullptr || e[0] != '0'; }();
+    return on && gpus_.size() == 1 && images_.empty() && rope_delta_ == 0 && o_.prefill_chunk > 1 && o_.seam_dir.empty() &&
+           !o_.repeatable;
+}
+void Model::lf_set_cuts(const std::vector<int>& abs_pos) {
+    const Config& c = c_;
+    lf_cuts_ = abs_pos;
+    lf_stage_.clear();
+    if (abs_pos.empty()) return;
+    size_t n_kda = 0;
+    for (int il = 0; il < c.n_layers; ++il) n_kda += c.kda[il] ? 1 : 0;
+    const size_t st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
+    const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
+    lf_stage_.resize(abs_pos.size());
+    for (auto& st : lf_stage_) {
+        st.states.assign(n_kda, std::vector<float>(st_elems));
+        st.convs.assign(n_kda, std::vector<float>(cs_elems));
+    }
+}
 void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
-                              const std::vector<std::pair<int64_t, uint64_t>>& pics, bool include_mla) const {
+                              const std::vector<std::pair<int64_t, uint64_t>>& pics, bool include_mla,
+                              int lf_staged) const {
     const Config& c = c_;
     const size_t st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
     const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
@@ -4882,7 +5529,12 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
         const Layer& l = layers_[(size_t) il];
         const Gpu& gp = gpus_[(size_t) l.dev_idx];
         cudaSetDevice(gp.dev);
-        if (l.kda) {
+        if (l.kda && lf_staged >= 0) {
+            const LfStage& st = lf_stage_.at((size_t) lf_staged);
+            const size_t ord = snap.states.size();
+            snap.states.push_back(st.states.at(ord));
+            snap.convs.push_back(st.convs.at(ord));
+        } else if (l.kda) {
             std::vector<float> sv(st_elems), cv(cs_elems);
             CK(cudaMemcpyAsync(sv.data(), l.state, st_elems * sizeof(float), cudaMemcpyDeviceToHost, gp.s));
             CK(cudaMemcpyAsync(cv.data(), l.conv_state, cs_elems * sizeof(float), cudaMemcpyDeviceToHost, gp.s));

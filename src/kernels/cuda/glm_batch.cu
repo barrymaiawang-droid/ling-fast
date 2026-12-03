@@ -28,6 +28,9 @@
 #undef __shfl_up_sync
 #pragma push_macro("__shfl_sync")
 #undef __shfl_sync
+#include <chrono>
+#include <cstdlib>
+#include <cstdio>
 #include <rocwmma/rocwmma.hpp>
 #pragma pop_macro("__shfl_xor_sync")
 #pragma pop_macro("__shfl_down_sync")
@@ -476,6 +479,69 @@ __global__ void __launch_bounds__(128) kda_out_kernel(const float* __restrict__ 
     const float ss = block_sum(o * o, sred);
     const float inv = rsqrtf(ss / 128.0f + eps);
     out[base] = __float2half(o * inv * norm_w[j] * dsigmoid(g2_raw[base]));
+}
+
+// ling-fast: the same two per-row passes with a wave a row and a block many rows (T x n_head rows as T x n_head
+// 128-thread blocks was 65K launches of a 128-value job).  A lane holds elements l, 32 + l, 64 + l, 96 + l; each 32 is
+// summed by warp_sum and the four sums added in order - block_sum's order, so the same bits.
+__device__ __forceinline__ float lf_add(float a, float b) {
+#pragma clang fp reassociate(off) contract(off)
+    return a + b;
+}
+__device__ __forceinline__ float lf_sq(float a) {
+#pragma clang fp contract(off)
+    return a * a;
+}
+__global__ void __launch_bounds__(256) kda_prep_wide_kernel(float* __restrict__ q, float* __restrict__ k,
+                                                            float* __restrict__ g1, const float* __restrict__ dt_bias,
+                                                            const float* __restrict__ ssm_a, float lb, int n_head,
+                                                            long long rows, int mode) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    for (long long r = (long long) blockIdx.x * 8 + w; r < rows; r += (long long) gridDim.x * 8) {
+        const int h = (int) (r % n_head);
+        const size_t base = (size_t) r * 128 + lane;
+        float qv[4], kv[4];
+        float ssq = 0.0f, ssk = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            qv[c] = q[base + 32 * c];
+            kv[c] = k[base + 32 * c];
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) ssq = lf_add(ssq, (mode & 1) ? warp_sum(qv[c] * qv[c]) : warp_sum(lf_sq(qv[c])));
+#pragma unroll
+        for (int c = 0; c < 4; ++c) ssk = lf_add(ssk, (mode & 1) ? warp_sum(kv[c] * kv[c]) : warp_sum(lf_sq(kv[c])));
+        const float iq = rsqrtf(ssq + 1e-6f), ik = rsqrtf(ssk + 1e-6f);
+        const float dq = sqrtf(ssq + 1e-6f), dk = sqrtf(ssk + 1e-6f);
+        const float jq = 1.0f / dq, jk = 1.0f / dk;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int i = lane + 32 * c;
+            const int m2 = mode >> 1;
+            q[base + 32 * c] = m2 == 0 ? qv[c] * iq : m2 == 1 ? qv[c] / dq : qv[c] * jq;
+            k[base + 32 * c] = m2 == 0 ? kv[c] * ik : m2 == 1 ? kv[c] / dk : kv[c] * jk;
+            g1[base + 32 * c] = __expf(lb * dsigmoid(-(g1[base + 32 * c] + dt_bias[h * 128 + i]) * ssm_a[h]));
+        }
+    }
+}
+__global__ void __launch_bounds__(256) kda_out_wide_kernel(const float* __restrict__ o_raw,
+                                                           const float* __restrict__ g2_raw,
+                                                           const float* __restrict__ norm_w, float eps, long long rows,
+                                                           __half* __restrict__ out) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    for (long long r = (long long) blockIdx.x * 8 + w; r < rows; r += (long long) gridDim.x * 8) {
+        const size_t base = (size_t) r * 128 + lane;
+        float o[4];
+        float ss = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) o[c] = o_raw[base + 32 * c] * rsqrtf(128.0f);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) ss = lf_add(ss, warp_sum(lf_sq(o[c])));
+        const float inv = rsqrtf(ss / 128.0f + eps);
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+            out[base + 32 * c] = __float2half(o[c] * inv * norm_w[lane + 32 * c] * dsigmoid(g2_raw[base + 32 * c]));
+    }
 }
 
 // ---------------------------------------------------------------- DSA
@@ -2302,15 +2368,111 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1_raw
 
 void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
-                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split) {
+                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split, int wide_T) {
     if (T <= 0) return;
+    if (wide_T < 0) wide_T = T;   // (a chunk scanned in pieces keeps the whole chunk's choice of helpers)
+    static const bool lf_t = std::getenv("LINGFAST_KDA_T") != nullptr;
+    static double lf_ms[3] = {0, 0, 0};
+    static long lf_n = 0;
+    auto lf_now = [&] { if (lf_t) (void) cudaStreamSynchronize(s); return std::chrono::steady_clock::now(); };
+    auto lf_t0 = lf_now();
+    static const bool lf_wide = [] { const char* e = std::getenv("LINGFAST_KDA_WIDE"); return e == nullptr || e[0] != '0'; }();
+    static const int lf_min_t = [] { const char* e = std::getenv("LINGFAST_MIN_T"); return e != nullptr ? std::atoi(e) : 512; }();
+    const long long lf_rows = (long long) T * n_head;
+    const unsigned lf_grid = (unsigned) std::max<long long>(1, std::min<long long>(2048, (lf_rows + 31) / 32));
+    static const int lf_mode = [] { const char* e = std::getenv("LINGFAST_KDA_MODE"); return e != nullptr ? std::atoi(e) : 0; }();
+    static const bool lf_chk = std::getenv("LINGFAST_KDA_CHECK") != nullptr;
+    static int lf_chk_n = 0;
+    const bool lf_do_chk = lf_chk && lf_chk_n < 6;
+    const size_t lf_ne = (size_t) lf_rows * 128;
+    auto lf_cmp = [&](const char* what, const void* da, const void* db, size_t bytes, bool half) {
+        std::vector<unsigned char> ha(bytes), hb(bytes);
+        (void) cudaMemcpyAsync(ha.data(), da, bytes, cudaMemcpyDeviceToHost, s);
+        (void) cudaMemcpyAsync(hb.data(), db, bytes, cudaMemcpyDeviceToHost, s);
+        (void) cudaStreamSynchronize(s);
+        const size_t w = half ? 2 : 4, n = bytes / w;
+        size_t nd = 0, first = 0;
+        for (size_t e = 0; e < n; ++e)
+            if (std::memcmp(&ha[e * w], &hb[e * w], w) != 0) { if (nd++ == 0) first = e; }
+        float fa = 0, fb = 0;
+        if (nd != 0 && !half) { std::memcpy(&fa, &ha[first * 4], 4); std::memcpy(&fb, &hb[first * 4], 4); }
+        std::fprintf(stderr, "lf kda-check %s: T=%d %zu of %zu differ (first at row %zu col %zu: %.9g vs %.9g)\n", what, T, nd, n,
+                     first / 128, first % 128, (double) fa, (double) fb);
+    };
+    float *lf_q2 = nullptr, *lf_k2 = nullptr, *lf_g2 = nullptr, *lf_q0 = nullptr;
+    if (lf_do_chk) {
+        (void) cudaMalloc(&lf_q0, lf_ne * 4);
+        (void) cudaMemcpyAsync(lf_q0, q, lf_ne * 4, cudaMemcpyDeviceToDevice, s);
+        (void) cudaMalloc(&lf_q2, lf_ne * 4); (void) cudaMalloc(&lf_k2, lf_ne * 4); (void) cudaMalloc(&lf_g2, lf_ne * 4);
+        (void) cudaMemcpyAsync(lf_q2, q, lf_ne * 4, cudaMemcpyDeviceToDevice, s);
+        (void) cudaMemcpyAsync(lf_k2, k, lf_ne * 4, cudaMemcpyDeviceToDevice, s);
+        (void) cudaMemcpyAsync(lf_g2, g1_raw, lf_ne * 4, cudaMemcpyDeviceToDevice, s);
+        kda_prep_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(lf_q2, lf_k2, lf_g2, dt_bias, ssm_a, lower_bound, n_head);
+    }
+    if (lf_wide && wide_T >= lf_min_t)
+        kda_prep_wide_kernel<<<lf_grid, 256, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound, n_head, lf_rows, lf_mode);
+    else
     kda_prep_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound,
                                                                          n_head);
+    if (lf_do_chk && lf_chk_n == 0) {
+        std::vector<float> h0(lf_ne), hn(lf_ne), ho(lf_ne);
+        (void) cudaMemcpy(h0.data(), lf_q0, lf_ne * 4, cudaMemcpyDeviceToHost);
+        (void) cudaMemcpy(hn.data(), q, lf_ne * 4, cudaMemcpyDeviceToHost);
+        (void) cudaMemcpy(ho.data(), lf_q2, lf_ne * 4, cudaMemcpyDeviceToHost);
+        int shown = 0;
+        for (long long r = 0; r < lf_rows && shown < 4; ++r) {
+            int nd = 0;
+            for (int i = 0; i < 128; ++i) nd += std::memcmp(&hn[r * 128 + i], &ho[r * 128 + i], 4) != 0;
+            if (nd == 0) continue;
+            ++shown;
+            double ss = 0;
+            float ws[4];
+            for (int c = 0; c < 4; ++c) {
+                float t[32];
+                for (int l = 0; l < 32; ++l) t[l] = h0[r * 128 + 32 * c + l] * h0[r * 128 + 32 * c + l];
+                for (int o = 16; o > 0; o >>= 1) { float u[32]; for (int l = 0; l < 32; ++l) u[l] = t[l] + t[l ^ o]; std::memcpy(t, u, sizeof t); }
+                ws[c] = t[0];
+            }
+            for (int i = 0; i < 128; ++i) ss += (double) h0[r * 128 + i] * h0[r * 128 + i];
+            const float seq = ((ws[0] + ws[1]) + ws[2]) + ws[3];
+            int i0 = 0;
+            for (int i = 0; i < 128; ++i) if (std::fabs(h0[r * 128 + i]) > std::fabs(h0[r * 128 + i0])) i0 = i;
+            std::fprintf(stderr, "lf kda-row %lld: %d/128 differ; exact ss %.9g tree ss %.9g (+1e-6: rsqrt %.9g); biggest in %.9g -> old %.9g (ratio %.9g) new %.9g (ratio %.9g)\n",
+                         r, nd, ss, (double) seq, 1.0 / std::sqrt((double) seq + 1e-6), (double) h0[r * 128 + i0], (double) ho[r * 128 + i0],
+                         (double) ho[r * 128 + i0] / h0[r * 128 + i0], (double) hn[r * 128 + i0], (double) hn[r * 128 + i0] / h0[r * 128 + i0]);
+        }
+    }
+    if (lf_do_chk) {
+        (void) cudaFree(lf_q0);
+        lf_cmp("prep.q", q, lf_q2, lf_ne * 4, false);
+        lf_cmp("prep.k", k, lf_k2, lf_ne * 4, false);
+        lf_cmp("prep.g1", g1_raw, lf_g2, lf_ne * 4, false);
+    }
+    auto lf_t1 = lf_now();
     if (kv_split == 8)
         kda_rec_split_kernel<16><<<dim3((unsigned) n_head, 8), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
     else
         kda_rec_split_kernel<32><<<dim3((unsigned) n_head, 4), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
+    auto lf_t2 = lf_now();
+    if (lf_do_chk) {
+        ++lf_chk_n;
+        kda_out_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(v, g2_raw, norm_w, eps, n_head, (__half*) lf_q2);
+        kda_out_wide_kernel<<<lf_grid, 256, 0, s>>>(v, g2_raw, norm_w, eps, lf_rows, (__half*) lf_k2);
+        lf_cmp("out", lf_k2, lf_q2, lf_ne * 2, true);
+        (void) cudaFree(lf_q2); (void) cudaFree(lf_k2); (void) cudaFree(lf_g2);
+    }
+    if (lf_wide && wide_T >= lf_min_t)
+        kda_out_wide_kernel<<<lf_grid, 256, 0, s>>>(v, g2_raw, norm_w, eps, lf_rows, (__half*) out16);
+    else
     kda_out_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(v, g2_raw, norm_w, eps, n_head, (__half*) out16);
+    if (lf_t) {
+        auto lf_t3 = lf_now();
+        lf_ms[0] += std::chrono::duration<double, std::milli>(lf_t1 - lf_t0).count();
+        lf_ms[1] += std::chrono::duration<double, std::milli>(lf_t2 - lf_t1).count();
+        lf_ms[2] += std::chrono::duration<double, std::milli>(lf_t3 - lf_t2).count();
+        if (++lf_n % 245 == 0)
+            std::fprintf(stderr, "lf kda: %ld calls prep %.1f ms rec %.1f ms out %.1f ms\n", lf_n, lf_ms[0], lf_ms[1], lf_ms[2]);
+    }
     check("kda_rec_split");
 }
 

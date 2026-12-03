@@ -2658,6 +2658,21 @@ void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_en
     pack_route_win_cpu_kernel<<<1, 32, 0, s>>>(ids, w, who, n_ent, dst);
 }
 
+// ling-fast: copies whole weight rows (ld bytes each) src[id[i]] -> dst[slot[i]]; builds the draft head's short vocabulary
+namespace {
+__global__ void lf_gather_rows_kernel(const uint8_t* src, uint8_t* dst, const int* pairs, int n, unsigned ld) {
+    const int i = (int) blockIdx.x;
+    if (i >= n) return;
+    const uint8_t* a = src + (size_t) pairs[2 * i + 1] * ld;
+    uint8_t* b = dst + (size_t) pairs[2 * i] * ld;
+    for (unsigned j = threadIdx.x; j < ld; j += blockDim.x) b[j] = a[j];
+}
+}  // namespace
+void lf_gather_rows(const uint8_t* src, uint8_t* dst, const int* pairs, int n, size_t ld, cudaStream_t s) {
+    if (n <= 0) return;
+    lf_gather_rows_kernel<<<(unsigned) n, 256, 0, s>>>(src, dst, pairs, n, (unsigned) ld);
+}
+
 void top1_prob_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, float* out_pair, cudaStream_t s) {
     constexpr int kBlocks = 128;
     top1_prob_s1_kernel<<<kBlocks, 256, 0, s>>>(logits, n, scratch_val, scratch_idx);

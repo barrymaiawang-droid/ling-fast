@@ -969,13 +969,13 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     };
 
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
-                         bool persist_disk) {
+                         bool persist_disk, int lf_staged = -1) {
         if (max_snaps == 0 || toks.size() < 8) return;
         for (const auto& s : snaps) {
             if (s.tokens.size() == toks.size() && s.tokens == toks && s.pics == pics) return;
         }
         ling::Model::KdaSnapshot sp;
-        model.save_kda_snapshot(sp, toks, pics, persist_disk || !rdir.empty());
+        model.save_kda_snapshot(sp, toks, pics, persist_disk || !rdir.empty(), lf_staged);
         if (persist_disk && !rdir.empty()) {
             std::string serr;
             if (!model.save_restore_disk(sp, rdir, serr) && !serr.empty()) {
@@ -1137,6 +1137,28 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         std::sort(cuts.begin(), cuts.end());
         cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
         cuts.push_back(r.ids.size());
+        // ling-fast: the whole new part in one pass, the restore points taken inside it (a cut used to end a pass:
+        // a 512-token tail chunk cost about a second on its own)
+        std::vector<size_t> lf_inner;
+        if (cuts.size() > 1 && model.lf_can_stage_cuts() && req_pic_sig.empty()) {
+            lf_inner.assign(cuts.begin(), cuts.end() - 1);
+            // Staged points are all held at once until the pass ends, so bound them by the restore-point budget:
+            // only the newest max_snaps would survive in the rolling cache anyway (0 = restore points are off).
+            // A request with more new marks than that loses the older ones' disk copies, nothing else.
+            if (lf_inner.size() > max_snaps) lf_inner.erase(lf_inner.begin(), lf_inner.end() - (ptrdiff_t) max_snaps);
+            std::vector<int> ip;
+            for (size_t cpos : lf_inner) ip.push_back((int) cpos);
+            model.lf_set_cuts(ip);
+            cuts.assign(1, r.ids.size());
+            // (LINGFAST_CUTS=2, a test: the one pass with no restore points taken - its answer must equal mode 1's)
+            static const bool lf_no_stage = [] { const char* e = std::getenv("LINGFAST_CUTS"); return e != nullptr && e[0] == '2'; }();
+            if (lf_no_stage) {
+                model.lf_set_cuts({});
+                lf_inner.clear();
+            }
+        } else {
+            model.lf_set_cuts({});
+        }
 
         bool cancelled = false;
         bool fatal_gpu = false;
@@ -1168,6 +1190,14 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     break;
                 }
                 cur_pos = seg_end;
+                for (size_t ci = 0; ci < lf_inner.size(); ++ci) {
+                    const size_t cpos = lf_inner[ci];
+                    std::vector<int> pref(r.ids.begin(), r.ids.begin() + (ptrdiff_t) cpos);
+                    const bool persist_it = (cpos == r.shared_mark || cpos == r.tail_mark || (cpos % 16384 == 0) ||
+                                             std::find(r.marks.begin(), r.marks.end(), cpos) != r.marks.end());
+                    push_snap(pref, {}, persist_it, (int) ci);
+                }
+                if (!lf_inner.empty()) model.lf_set_cuts({});
                 if (seg_end < r.ids.size()) {
                     // Save intermediate restore point (shared start / last user turn / every 16K), persisted to disk if configured
                     std::vector<int> pref(r.ids.begin(), r.ids.begin() + (ptrdiff_t) seg_end);
@@ -1260,6 +1290,11 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         const char* finish = "length";
         unsigned long long d_off = 0, d_acc = 0, d_rounds = 0;
         double draft_ms_tot = 0.0, verify_ms_tot = 0.0;
+        // ling-fast counters (LINGFAST_STAT): plain steps, draft attempts that proposed nothing, commit time, and
+        // rounds by (proposed K, kept)
+        double lf_plain_ms = 0.0, lf_commit_ms = 0.0, lf_empty_ms = 0.0, lf_look_ms = 0.0;
+        unsigned long long lf_plain = 0, lf_empty = 0, lf_look_rounds = 0, lf_hist[4][4] = {}, lf_vn[5] = {};
+        double lf_vms[5] = {};
         bool in_think = (r.think_budget > 0 && r.think_end >= 0);
 
         auto emit_stat = [&]() {
@@ -1285,6 +1320,21 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         d_rounds, d_acc, d_off, draft_ms_tot, verify_ms_tot,
                         model.vision_room(), st.graph_captures, st.launches_per_tok);
             std::fflush(stdout);
+        };
+
+        auto lf_print_stat = [&]() {
+        static const bool lf_stat = std::getenv("LINGFAST_STAT") != nullptr;   // ling-fast: the drafting counters in the log
+            if (lf_stat) {
+            const double dms = now_ms() - t1;
+                std::fprintf(stderr, "lf stat: out=%d ms=%.1f rounds=%llu acc=%llu off=%llu draft_ms=%.1f verify_ms=%.1f "
+                             "plain=%llu/%.1fms empty_draft=%llu/%.1fms lookup=%llu/%.1fms commit_ms=%.1f "
+                             "K1[kept0,1]=%llu,%llu K2=%llu,%llu,%llu K3=%llu,%llu,%llu,%llu\n",
+                             (int) produced, dms, d_rounds, d_acc, d_off, draft_ms_tot, verify_ms_tot, lf_plain, lf_plain_ms,
+                             lf_empty, lf_empty_ms, lf_look_rounds, lf_look_ms, lf_commit_ms, lf_hist[1][0], lf_hist[1][1],
+                             lf_hist[2][0], lf_hist[2][1], lf_hist[2][2], lf_hist[3][0], lf_hist[3][1], lf_hist[3][2],
+                             lf_hist[3][3]);
+            std::fprintf(stderr, "lf stat: verify ms by width W2=%.1f/%llu W3=%.1f/%llu W4=%.1f/%llu\n", lf_vms[2], lf_vn[2], lf_vms[3], lf_vn[3], lf_vms[4], lf_vn[4]);
+            }
         };
 
         auto emit_token = [&](int tok) -> bool {
@@ -1326,6 +1376,27 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     }
                 } else {
                     int streak = 0, pause = 0, wait_p = 16;
+                    // ling-fast: LINGFAST_DRAFT_POLICY="maxk,s1,s2,floor" - the draft depth cap (0: calibration's), the
+                    // full-accept streaks that add one and two to the base depth, the confidence floor (< 0: the
+                    // server's); LINGFAST_LOOKUP_GATE="thr,n" - lookup paused n rounds when its accept average falls
+                    // under thr (0: never).  Drafts are verified, so these change speed only.
+                    static const struct LfPol {
+                        // (measured on the answer-speed bench, 12-03: stock 83.7 code / 53.8 prose, these 88-90 / 57-58)
+                        int maxk = 3, s1 = 0, s2 = 1, look_n = 32;
+                        float floor = 0.7f, look_thr = 0.5f;
+                        bool split = true;   // (the draft head's streak / pause fed by its own rounds only)
+                        LfPol() {
+                            const char* pe = std::getenv("LINGFAST_DRAFT_POLICY");
+                            if (pe != nullptr && std::strcmp(pe, "stock") == 0) {   // (the unmodified engine's rule)
+                                maxk = 0, s1 = 2, s2 = 1 << 30, look_n = 0, floor = -1.0f, look_thr = 0.0f, split = false;
+                                return;
+                            }
+                            if (const char* e = pe) std::sscanf(e, "%d,%d,%d,%f", &maxk, &s1, &s2, &floor);
+                            if (const char* e = std::getenv("LINGFAST_LOOKUP_GATE")) std::sscanf(e, "%f,%d", &look_thr, &look_n);
+                        }
+                    } lf_pol;
+                    double lf_look_ema = 0.6;
+                    int lf_look_pause = 0;
                     double acc_ema = 0.65;
                     std::vector<int> drafts;
                     std::vector<float> confs;
@@ -1342,31 +1413,43 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         const int cap_k = std::min({ling::Model::kMaxWin - 1, rem - 1, std::max(0, think_rem - 1)});
 
                         drafts.clear();
+                        bool lf_from_mtp = false;
                         const double td0 = now_ms();
-                        if (cap_k > 0 && req_lookup) {
+                        if (lf_look_pause > 0) --lf_look_pause;
+                        else if (cap_k > 0 && req_lookup) {
                             // Try prompt lookup first (zero-cost suffix match for copy/edit prompts)
                             std::vector<int> hist_plus = live_tokens;
                             hist_plus.push_back(cur_tok);
                             suffix_draft(hist_plus, cap_k, drafts);
+                            lf_look_ms += now_ms() - td0;
+                            if (!drafts.empty()) ++lf_look_rounds;
                         }
                         if (drafts.empty() && cap_k > 0 && req_mtp) {
                             int want_k = base_k;
                             if (auto_spec) {
                                 if (pause > 0) { --pause; want_k = 0; }
-                                else want_k = std::min(max_k_lim, base_k + (streak >= 2 ? 1 : 0));
+                                else want_k = std::min(lf_pol.maxk > 0 ? lf_pol.maxk : max_k_lim,
+                                                       base_k + (streak >= lf_pol.s2 ? 2 : streak >= lf_pol.s1 ? 1 : 0));
                             }
                             want_k = std::min(want_k, cap_k);
                             if (want_k > 0) {
-                                model.mtp_draft(cur_tok, pos, want_k, default_floor, drafts, confs, f0, cum_cut);
+                                lf_from_mtp = true;
+                                model.mtp_draft(cur_tok, pos, want_k, lf_pol.floor >= 0.0f ? lf_pol.floor : default_floor, drafts,
+                                                confs, f0, cum_cut);
                             }
                         }
                         draft_ms_tot += now_ms() - td0;
 
                         const int K = (int) drafts.size();
                         if (K == 0) {
+                            lf_empty_ms += now_ms() - td0;
+                            ++lf_empty;
+                            const double tp0 = now_ms();
                             logits = model.step(cur_tok, pos++);
                             live_tokens.push_back(cur_tok);
                             cur_tok = sample_one(logits, live_tokens);
+                            lf_plain_ms += now_ms() - tp0;
+                            ++lf_plain;
                             alive = emit_token(cur_tok);
                             continue;
                         }
@@ -1415,16 +1498,27 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                             }
                         }
                         verify_ms_tot += now_ms() - tv0;
+                        if (W <= 4) { lf_vms[W] += now_ms() - tv0; ++lf_vn[W]; }
 
                         const int n_accept = 1 + kept;
+                        const double tc0 = now_ms();
                         model.commit_window(n_accept, W, pos, win_toks);
+                        lf_commit_ms += now_ms() - tc0;
+                        if (K < 4) ++lf_hist[K][kept];
                         for (int t = 0; t < n_accept; ++t) live_tokens.push_back(win_toks[t]);
                         pos += n_accept;
                         d_off += (unsigned long long) K;
                         d_acc += (unsigned long long) kept;
                         ++d_rounds;
 
-                        if (auto_spec && req_mtp) {
+                        if (!lf_from_mtp && lf_pol.look_n > 0) {
+                            lf_look_ema = 0.7 * lf_look_ema + 0.3 * (double) kept / (double) K;
+                            if (lf_look_ema < (double) lf_pol.look_thr) {
+                                lf_look_pause = lf_pol.look_n;
+                                lf_look_ema = 0.6;
+                            }
+                        }
+                        if (auto_spec && req_mtp && (lf_from_mtp || !lf_pol.split)) {
                             streak = (kept == K) ? (streak + 1) : 0;
                             const double step_rate = (double) kept / (double) K;
                             acc_ema = 0.85 * acc_ema + 0.15 * step_rate;
@@ -1477,6 +1571,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         const ling::TierStats st1 = model.stats();
         const unsigned long long dh = st1.vram_hits - st0.vram_hits;
         const unsigned long long dp = st1.picks - st0.picks;
+        lf_print_stat();
         std::fprintf(stderr, "ling stat: decode %.2f ms/tok (%.2f t/s) prompt %.1f ms\n",
                      produced > 0 ? decode_ms / (double) produced : 0.0,
                      decode_ms > 0.0 ? 1000.0 * (double) produced / decode_ms : 0.0, prompt_ms);

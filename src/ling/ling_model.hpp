@@ -190,7 +190,13 @@ public:
     using KdaSnapshot = sys::RestoreSnapshotData;
     const sys::RestoreExpect& restore_expect() const { return restore_expect_; }
     void save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
-                           const std::vector<std::pair<int64_t, uint64_t>>& pics, bool include_mla = true) const;
+                           const std::vector<std::pair<int64_t, uint64_t>>& pics, bool include_mla = true,
+                           int lf_staged = -1) const;
+    // ling-fast: restore points inside one prompt pass.  lf_set_cuts names absolute positions; the next prefill keeps
+    // each recurrent layer's state as it stood after that many tokens (the scan split there, nothing else changes);
+    // save_kda_snapshot(..., lf_staged = i) then builds cut i's restore point from what was kept.
+    bool lf_can_stage_cuts() const;
+    void lf_set_cuts(const std::vector<int>& abs_pos);
     void restore_kda_snapshot(const KdaSnapshot& snap);
     bool save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const;
     bool load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
@@ -205,7 +211,7 @@ public:
                          const std::function<bool(int, int)>& on_progress = nullptr,
                          const std::atomic<bool>* stop_flag = nullptr);
 
-    const float* mtp_step(const float* h_nextn_dev, int next_token, int pos);
+    const float* mtp_step(const float* h_nextn_dev, int next_token, int pos, bool kv_only = false);
 
     static constexpr int kMaxWin = 4;
     const float* step_window(const int* tokens, int W, int pos0);
@@ -475,6 +481,24 @@ private:
     int mtp_pf_pos0_ = 0;
     std::unique_ptr<VisionTower> vision_;
     std::vector<Image> images_;
+    struct LfStage { std::vector<std::vector<float>> states, convs; };
+    std::vector<int> lf_cuts_;
+    std::vector<LfStage> lf_stage_;
+    std::vector<std::pair<int, int>> lf_cur_cuts_;   // (tokens into the chunk, cut index) for the layer being read
+    int lf_cur_ord_ = 0;                             // that layer's place among the recurrent layers
+    float* lf_conv_tmp_ = nullptr;
+    // ling-fast: short vocabulary for the draft head (drafts are always verified, so this changes speed only)
+    uint8_t* lf_sv_w_ = nullptr;                     // cap rows of the output matrix, device
+    int* lf_sv_pairs_ = nullptr;                     // (slot, id) upload buffer, device
+    std::vector<int> lf_sv_ids_;                     // slot -> token id
+    std::vector<int> lf_sv_slot_;                    // token id -> slot or -1
+    std::vector<int> lf_sv_pend_;                    // (slot, id) pairs not yet copied
+    int lf_sv_cap_ = 0, lf_sv_seed_ = 0, lf_sv_ring_ = 0;
+    bool lf_sv_on_ = false, lf_sv_use_ = false;
+    void lf_sv_init();
+    void lf_sv_add(const int* ids, int n, bool generated = false);
+    float lf_sv_miss_ = 0.0f;                        // share of recent answer tokens that were not in the list
+    void lf_sv_flush();
     int rope_delta_ = 0;
     bool vlent_ = false;
     std::vector<VlendSaved> vlend_saved_;

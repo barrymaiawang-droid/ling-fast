@@ -2377,6 +2377,63 @@ __global__ void __launch_bounds__(1024) moe_sort_kernel(const int* __restrict__ 
         if (row_of[i] >= 0) tok[row_of[i]] = i / n_used;
 #endif
 }
+#if defined(MAYA_USE_HIP)
+// ling-fast: moe_sort_kernel's two closing passes (each expert's rows put in token order) over the whole device
+// instead of inside its one block - the same row_of / tok as that kernel leaves.  split: the first kernel stops after
+// the scatter; bounds[e] .. bounds[e + 1] is expert e's rows.
+__global__ void __launch_bounds__(1024) moe_sort_head_kernel(const int* __restrict__ ids, int n_ent, int n_exp,
+                                                             int* __restrict__ bounds, int* __restrict__ tok,
+                                                             int* __restrict__ row_of, int n_used,
+                                                             const int* __restrict__ slot, float* __restrict__ w) {
+    __shared__ int cnt[1024];
+    for (int e = threadIdx.x; e < n_exp; e += blockDim.x) cnt[e] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_ent; i += blockDim.x) {
+        const int s = slot ? slot[ids[i]] : ids[i];
+        if (s >= 0) atomicAdd(&cnt[s], 1);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int off = 0;
+        for (int e = 0; e < n_exp; ++e) {
+            const int c = cnt[e];
+            bounds[e] = off;
+            cnt[e] = off;
+            off += c;
+        }
+        bounds[n_exp] = off;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_ent; i += blockDim.x) {
+        const int s = slot ? slot[ids[i]] : ids[i];
+        if (s < 0) {
+            row_of[i] = -1;
+            if (w) w[i] = 0.0f;
+            continue;
+        }
+        const int r = atomicAdd(&cnt[s], 1);
+        tok[r] = i / n_used;
+    }
+}
+__global__ void __launch_bounds__(256) moe_sort_rank_kernel(const int* __restrict__ ids, int n_ent,
+                                                            const int* __restrict__ bounds, const int* __restrict__ tok,
+                                                            int* __restrict__ row_of, int n_used,
+                                                            const int* __restrict__ slot) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_ent) return;
+    const int s = slot ? slot[ids[i]] : ids[i];
+    if (s < 0) return;
+    const int t = i / n_used, b0 = bounds[s], b1 = bounds[s + 1];
+    int rank = 0;
+    for (int r = b0; r < b1; ++r) rank += tok[r] < t ? 1 : 0;
+    row_of[i] = b0 + rank;
+}
+__global__ void __launch_bounds__(256) moe_sort_place_kernel(int n_ent, int* __restrict__ tok,
+                                                             const int* __restrict__ row_of, int n_used) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_ent && row_of[i] >= 0) tok[row_of[i]] = i / n_used;
+}
+#endif
 __global__ void moe_combine_kernel(const float* __restrict__ y, const int* __restrict__ row_of,
                                    const float* __restrict__ w, int n_used, int n, float* __restrict__ out, int acc) {
     const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3884,6 +3941,18 @@ void moe_sort(const int* ids, int T, int n_used, int n_exp, int* bounds, int* to
         g_err.fetch_add(1);
         return;
     }
+#if defined(MAYA_USE_HIP)
+    static const bool lf_split = [] { const char* e = std::getenv("LINGFAST_SORT"); return e == nullptr || e[0] != '0'; }();
+    if (lf_split && T >= 512) {
+        const int n_ent = T * n_used;
+        const unsigned g = (unsigned) ((n_ent + 255) / 256);
+        moe_sort_head_kernel<<<1, 1024, 0, s>>>(ids, n_ent, slot ? n_slots : n_exp, bounds, tok, row_of, n_used, slot, w);
+        moe_sort_rank_kernel<<<g, 256, 0, s>>>(ids, n_ent, bounds, tok, row_of, n_used, slot);
+        moe_sort_place_kernel<<<g, 256, 0, s>>>(n_ent, tok, row_of, n_used);
+        check("moe_sort");
+        return;
+    }
+#endif
     moe_sort_kernel<<<1, 1024, 0, s>>>(ids, T * n_used, slot ? n_slots : n_exp, bounds, tok, row_of, n_used, slot, w);
     check("moe_sort");
 }

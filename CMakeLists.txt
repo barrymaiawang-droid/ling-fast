@@ -1248,7 +1248,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                              src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
                              src/kernels/cuda/glmd_dec.cu src/kernels/cuda/glmd_batch.cu
                              src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_lane_parity.cpp
-                             src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_lt.cu)
+                             src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_lt.cu src/ling/lf_lt.cu)
     if(MSVC)   # (no contraction either way: the CPU lane's rows must match the GPU's bit for bit)
       set_source_files_properties(src/ling/ling_parity.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
     else()
@@ -1267,6 +1267,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     endif()
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (ds4_lt.cu's dense GEMMs on AMD, as maya-hy4's)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
+      set_source_files_properties(src/ling/lf_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
       target_link_libraries(maya-ling PRIVATE roc::hipblaslt)
     endif()
     if(MAYA_BUILD_TESTS)
